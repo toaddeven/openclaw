@@ -4,10 +4,30 @@ export type MemoryBackend = "builtin" | "qmd";
 export type MemoryCitationsMode = "auto" | "on" | "off";
 export type MemoryQmdSearchMode = "query" | "search" | "vsearch";
 
+export type AutoRecallConfig = {
+  /** Enable auto-recall: automatically search memory before each user message. */
+  enabled?: boolean;
+  /** Max search results to inject (default: 5). */
+  maxResults?: number;
+  /** Max chars to inject into prompt (default: 3000). */
+  maxInjectedChars?: number;
+  /** Min score threshold (default: 0.3). */
+  minScore?: number;
+  /** Temporal decay: weight recent results higher. */
+  temporalDecay?: {
+    /** Enable temporal decay (default: true). */
+    enabled?: boolean;
+    /** Half-life in days — results this old get 50% weight (default: 7). */
+    halfLifeDays?: number;
+  };
+};
+
 export type MemoryConfig = {
   backend?: MemoryBackend;
   citations?: MemoryCitationsMode;
   qmd?: MemoryQmdConfig;
+  /** Auto-recall: automatically search and inject memory context before each prompt. */
+  autoRecall?: AutoRecallConfig;
 };
 
 export type MemoryQmdConfig = {

@@ -111,11 +111,29 @@ const MemoryQmdSchema = z
   })
   .strict();
 
+const AutoRecallSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    maxResults: z.number().int().min(1).max(20).optional(),
+    maxInjectedChars: z.number().int().min(100).max(20000).optional(),
+    minScore: z.number().min(0).max(1).optional(),
+    temporalDecay: z
+      .object({
+        enabled: z.boolean().optional(),
+        halfLifeDays: z.number().min(1).max(365).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .optional();
+
 const MemorySchema = z
   .object({
     backend: z.union([z.literal("builtin"), z.literal("qmd")]).optional(),
     citations: z.union([z.literal("auto"), z.literal("on"), z.literal("off")]).optional(),
     qmd: MemoryQmdSchema.optional(),
+    autoRecall: AutoRecallSchema,
   })
   .strict()
   .optional();

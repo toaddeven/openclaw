@@ -2138,7 +2138,10 @@ export async function runEmbeddedAttempt(
       const getAbortReason = (signal: AbortSignal): unknown =>
         "reason" in signal ? (signal as { reason?: unknown }).reason : undefined;
       const makeTimeoutAbortReason = (): Error => {
-        const err = new Error("request timed out");
+        const elapsedMs = Date.now() - timerSetAt;
+        const err = new Error(
+          `request timed out after ${elapsedMs}ms (limit=${params.timeoutMs}ms) provider=${params.provider} model=${params.modelId} thinkLevel=${params.thinkLevel}`,
+        );
         err.name = "TimeoutError";
         return err;
       };
@@ -2238,12 +2241,28 @@ export async function runEmbeddedAttempt(
 
       let abortWarnTimer: NodeJS.Timeout | undefined;
       const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
+      const timerSetAt = Date.now();
       const abortTimer = setTimeout(
         () => {
           if (!isProbeSession) {
+            const elapsedMs = Date.now() - timerSetAt;
+            const timeoutStack = new Error("embedded run timeout").stack;
             log.warn(
-              `embedded run timeout: runId=${params.runId} sessionId=${params.sessionId} timeoutMs=${params.timeoutMs}`,
+              `embedded run timeout: runId=${params.runId} sessionId=${params.sessionId} timeoutMs=${params.timeoutMs} elapsedMs=${elapsedMs} isStreaming=${activeSession.isStreaming} isCompacting=${activeSession.isCompacting} provider=${params.provider} model=${params.modelId} thinkLevel=${params.thinkLevel}`,
             );
+            log.warn("embedded run timeout details", {
+              event: "embedded_run_timeout",
+              runId: params.runId,
+              sessionId: params.sessionId,
+              timeoutMs: params.timeoutMs,
+              elapsedMs,
+              isStreaming: activeSession.isStreaming,
+              isCompacting: activeSession.isCompacting,
+              provider: params.provider,
+              model: params.modelId,
+              thinkLevel: params.thinkLevel,
+              stack: timeoutStack,
+            });
           }
           if (
             shouldFlagCompactionTimeout({
@@ -2306,9 +2325,26 @@ export async function runEmbeddedAttempt(
       try {
         const promptStartedAt = Date.now();
 
+        // Auto-recall: search QMD memory with user message keywords and inject results.
+        let effectivePrompt = params.prompt;
+        {
+          const { performAutoRecall } = await import("../../../memory/auto-recall.js");
+          const autoRecallResult = params.config
+            ? await performAutoRecall({
+                prompt: params.prompt,
+                cfg: params.config,
+                agentId: sessionAgentId,
+                sessionKey: params.sessionKey,
+              })
+            : null;
+          if (autoRecallResult) {
+            effectivePrompt = `${autoRecallResult}\n\n${params.prompt}`;
+            log.debug(`auto-recall: prepended ${autoRecallResult.length} chars of recalled memory`);
+          }
+        }
+
         // Run before_prompt_build hooks to allow plugins to inject prompt context.
         // Legacy compatibility: before_agent_start is also checked for context fields.
-        let effectivePrompt = params.prompt;
         const hookCtx = {
           agentId: hookAgentId,
           sessionKey: params.sessionKey,
