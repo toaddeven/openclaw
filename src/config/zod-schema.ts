@@ -117,10 +117,11 @@ const AutoRecallSchema = z
     maxResults: z.number().int().min(1).max(20).optional(),
     maxInjectedChars: z.number().int().min(100).max(20000).optional(),
     minScore: z.number().min(0).max(1).optional(),
+    searchTimeoutMs: z.number().int().min(500).max(30000).optional(),
     temporalDecay: z
       .object({
         enabled: z.boolean().optional(),
-        halfLifeDays: z.number().min(1).max(365).optional(),
+        recencyBoost: z.number().min(0).max(1).optional(),
       })
       .strict()
       .optional(),

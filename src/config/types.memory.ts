@@ -13,12 +13,14 @@ export type AutoRecallConfig = {
   maxInjectedChars?: number;
   /** Min score threshold (default: 0.3). */
   minScore?: number;
+  /** Search timeout in ms — returns null if QMD search exceeds this (default: 3000). */
+  searchTimeoutMs?: number;
   /** Temporal decay: weight recent results higher. */
   temporalDecay?: {
     /** Enable temporal decay (default: true). */
     enabled?: boolean;
-    /** Half-life in days — results this old get 50% weight (default: 7). */
-    halfLifeDays?: number;
+    /** How much to reduce oldest result's score relative to newest (0-1, default: 0.5). */
+    recencyBoost?: number;
   };
 };
 

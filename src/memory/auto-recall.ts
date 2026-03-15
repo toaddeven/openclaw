@@ -21,15 +21,16 @@ const DEFAULT_MAX_RESULTS = 5;
 const DEFAULT_MAX_INJECTED_CHARS = 3000;
 const DEFAULT_MIN_SCORE = 0.3;
 const DEFAULT_RECENCY_BOOST = 0.5;
+const DEFAULT_SEARCH_TIMEOUT_MS = 3000;
 
 export type ResolvedAutoRecallConfig = {
   enabled: boolean;
   maxResults: number;
   maxInjectedChars: number;
   minScore: number;
+  searchTimeoutMs: number;
   temporalDecay: {
     enabled: boolean;
-    /** How much to boost the most recent result relative to the oldest (0-1, default 0.5). */
     recencyBoost: number;
   };
 };
@@ -37,60 +38,80 @@ export type ResolvedAutoRecallConfig = {
 export function resolveAutoRecallConfig(
   raw: AutoRecallConfig | undefined,
 ): ResolvedAutoRecallConfig {
+  const recencyBoost = raw?.temporalDecay?.recencyBoost ?? DEFAULT_RECENCY_BOOST;
   return {
     enabled: raw?.enabled ?? false,
     maxResults: raw?.maxResults ?? DEFAULT_MAX_RESULTS,
     maxInjectedChars: raw?.maxInjectedChars ?? DEFAULT_MAX_INJECTED_CHARS,
     minScore: raw?.minScore ?? DEFAULT_MIN_SCORE,
+    searchTimeoutMs: raw?.searchTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS,
     temporalDecay: {
       enabled: raw?.temporalDecay?.enabled ?? true,
-      recencyBoost:
-        raw?.temporalDecay?.halfLifeDays != null
-          ? Math.min(1, Math.max(0, raw.temporalDecay.halfLifeDays / 14))
-          : DEFAULT_RECENCY_BOOST,
+      recencyBoost: Math.min(1, Math.max(0, recencyBoost)),
     },
   };
 }
 
+// Metadata line prefixes that appear in feishu channel messages.
+// These are matched line-by-line so they don't accidentally eat user content.
+const METADATA_LINE_PREFIXES = [
+  "Conversation info (untrusted metadata):",
+  "Sender (untrusted metadata):",
+  "Replied message (untrusted, for context):",
+  "Chat history since last reply (untrusted, for context):",
+  "System:",
+];
+
 /**
  * Extract a concise search query from user message text.
- * Strips metadata/JSON blocks and keeps the actual user message.
+ * Strips metadata blocks and keeps the actual user message.
  *
  * IMPORTANT: We pass the cleaned message directly to QMD rather than
  * extracting keywords ourselves. QMD has its own tokenization and query
  * expansion that handles Chinese/multilingual text much better than
  * character-level keyword extraction.
  */
-function buildSearchQuery(prompt: string): string {
-  // Strip common metadata patterns from feishu/channel messages
-  let cleaned = prompt
-    .replace(/```json[\s\S]*?```/g, "")
-    .replace(/\[message_id:[^\]]*\]/g, "")
-    .replace(/Conversation info \(untrusted metadata\):/g, "")
-    .replace(/Sender \(untrusted metadata\):/g, "")
-    .replace(/\{[\s\S]*?\}/g, "")
-    .replace(/Chat history since last reply[\s\S]*?```/g, "")
-    .replace(/Replied message[\s\S]*?```/g, "")
-    .replace(/\[Replying to:[^\]]*\]/g, "")
-    .trim();
+export function buildSearchQuery(prompt: string): string {
+  // Remove fenced code blocks (```...```) — these are usually metadata JSON
+  let cleaned = prompt.replace(/```[\s\S]*?```/g, "");
 
-  // Extract just the last user message if there are multiple lines
-  const lines = cleaned.split("\n").filter((l) => l.trim());
-  if (lines.length > 0) {
-    // Take the last meaningful line (often the actual user message)
-    cleaned = lines[lines.length - 1].trim();
-    // Remove sender prefix like "ou_xxx: "
-    cleaned = cleaned.replace(/^ou_[a-f0-9]+:\s*/i, "");
-    // Remove @mention patterns
-    cleaned = cleaned
-      .replace(/@_all\s*/g, "")
-      .replace(/@\S+\s*/g, "")
-      .trim();
+  // Remove [message_id:...] and [Replying to:...] tags
+  cleaned = cleaned.replace(/\[message_id:[^\]]*\]/g, "");
+  cleaned = cleaned.replace(/\[Replying to:[^\]]*\]/g, "");
+
+  // Split into lines and filter out metadata lines
+  const lines = cleaned.split("\n").filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return false;
+    }
+    // Drop lines that start with known metadata prefixes
+    for (const prefix of METADATA_LINE_PREFIXES) {
+      if (trimmed.startsWith(prefix)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  if (lines.length === 0) {
+    return "";
   }
+
+  // Take the last meaningful line (the actual user message in feishu format)
+  let message = lines[lines.length - 1].trim();
+
+  // Remove sender prefix like "ou_xxx: "
+  message = message.replace(/^ou_[a-f0-9]+:\s*/i, "");
+  // Remove @mention patterns
+  message = message
+    .replace(/@_all\s*/g, "")
+    .replace(/@\S+\s*/g, "")
+    .trim();
 
   // Pass cleaned message directly to QMD — let QMD handle tokenization
   // Truncate to reasonable length for search
-  return cleaned.substring(0, 300);
+  return message.substring(0, 300);
 }
 
 // Date pattern in memory file paths: memory/2026-03-15.md
@@ -104,7 +125,7 @@ async function getResultTimestamp(
   result: MemorySearchResult,
   workspaceDir: string,
 ): Promise<number> {
-  // Try to extract date from path (e.g., memory/2026-03-15.md, sessions/xxx.md)
+  // Try to extract date from path (e.g., memory/2026-03-15.md)
   const dateMatch = DATED_PATH_RE.exec(result.path);
   if (dateMatch) {
     const ts = Date.UTC(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]));
@@ -121,7 +142,6 @@ async function getResultTimestamp(
     const stat = await fs.stat(absPath);
     return stat.mtimeMs;
   } catch {
-    // If we can't stat, use 0 (oldest)
     return 0;
   }
 }
@@ -129,14 +149,13 @@ async function getResultTimestamp(
 /**
  * Apply relative recency weighting to search results.
  *
- * Instead of absolute day-based decay, this ranks by recency relative
- * to the newest result. The newest result keeps its original score,
- * and older results get their scores reduced proportionally.
+ * The newest result keeps its original score; older results get reduced
+ * proportionally based on their relative age within the result set.
  *
  * Formula: finalScore = originalScore * (1 - recencyBoost * relativeAge)
  * where relativeAge = (newestTs - thisTs) / (newestTs - oldestTs), range [0, 1]
  */
-async function applyRelativeRecencyWeighting(
+export async function applyRelativeRecencyWeighting(
   results: MemorySearchResult[],
   recencyBoost: number,
   workspaceDir: string,
@@ -145,7 +164,6 @@ async function applyRelativeRecencyWeighting(
     return results;
   }
 
-  // Get timestamps for all results
   const timestamps = await Promise.all(results.map((r) => getResultTimestamp(r, workspaceDir)));
 
   const newestTs = Math.max(...timestamps);
@@ -153,17 +171,13 @@ async function applyRelativeRecencyWeighting(
   const timeSpan = newestTs - oldestTs;
 
   if (timeSpan <= 0) {
-    // All results have the same timestamp, no reweighting needed
     return results;
   }
 
   return results.map((result, i) => {
-    const relativeAge = (newestTs - timestamps[i]) / timeSpan; // 0 = newest, 1 = oldest
+    const relativeAge = (newestTs - timestamps[i]) / timeSpan;
     const multiplier = 1 - recencyBoost * relativeAge;
-    return {
-      ...result,
-      score: result.score * multiplier,
-    };
+    return { ...result, score: result.score * multiplier };
   });
 }
 
@@ -198,8 +212,17 @@ function formatRecallResults(results: MemorySearchResult[], maxChars: number): s
   if (parts.length === 0) {
     return "";
   }
-
   return `<auto_recall>\n${parts.join("\n\n")}\n</auto_recall>`;
+}
+
+/**
+ * Race a promise against a timeout. Returns null on timeout.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([
+    promise,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
 }
 
 /**
@@ -235,16 +258,26 @@ export async function performAutoRecall(params: {
       return null;
     }
 
-    let results = await manager.search(query, {
-      maxResults: config.maxResults * 2, // fetch extra for post-filter
-      minScore: config.minScore,
-      sessionKey: params.sessionKey,
-    });
+    // Search with timeout to avoid blocking the conversation
+    const searchResult = await withTimeout(
+      manager.search(query, {
+        maxResults: config.maxResults * 2,
+        minScore: config.minScore,
+        sessionKey: params.sessionKey,
+      }),
+      config.searchTimeoutMs,
+    );
 
-    if (!results || results.length === 0) {
-      log.debug(`auto-recall: no results for query "${query}"`);
+    if (!searchResult || searchResult.length === 0) {
+      if (searchResult === null) {
+        log.warn(`auto-recall: search timed out after ${config.searchTimeoutMs}ms`);
+      } else {
+        log.debug(`auto-recall: no results for query "${query}"`);
+      }
       return null;
     }
+
+    let results = searchResult;
 
     // Apply relative recency weighting: newest results rank higher
     if (config.temporalDecay.enabled) {
@@ -254,8 +287,6 @@ export async function performAutoRecall(params: {
         config.temporalDecay.recencyBoost,
         workspaceDir,
       );
-
-      // Re-sort by weighted score
       results.sort((a, b) => b.score - a.score);
     }
 
@@ -277,7 +308,6 @@ export async function performAutoRecall(params: {
     );
     return formatted;
   } catch (err) {
-    // Auto-recall should never block the conversation
     log.warn(`auto-recall failed: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
